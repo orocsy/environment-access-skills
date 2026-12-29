@@ -1,6 +1,6 @@
 ---
 name: secure-key-handoff
-description: 为向客户或同事索取 API Key、Webhook secret 等凭据生成按平台配置的短步骤和安全交接包，支持离线 HTML、隐藏输入的命令行及密码管理器备用方案。适用于“管老板要某平台 key”“安全交接凭据”；不自动申请权限、发送消息、调用支付或部署。
+description: 为向客户或同事索取 API Key、Webhook secret 等凭据生成按平台配置的短步骤和安全交接包，支持本机交接页（粘贴一次，验证后存到本机文件和/或 GitHub 密钥）、离线 HTML、隐藏输入的命令行及密码管理器备用方案。适用于“管老板要某平台 key”“安全交接凭据”；不自动申请权限、发送消息、调用支付或部署。
 ---
 
 # 安全密钥交接
@@ -18,6 +18,8 @@ description: 为向客户或同事索取 API Key、Webhook secret 等凭据生�
 ## 只给对方一条流程
 
 选择一个渠道，先告知为什么适合；不要把所有备选塞进老板说明。
+
+拿着密钥的人就在这台电脑前（例如用户本人换 Key）：直接开[本机交接页](references/local-page.md)，不用下面的加密包，也不要让他运行命令。对方在别的电脑上，按下面选：
 
 1. 对方能在电脑打开本地文件：生成离线 HTML 包。接收方私钥留在本机，交付包只有公钥、请求和页面。
 2. HTML 不可用、对方有 Node.js 22.13+：交付同一请求文件和 `handoff.mjs`，用隐藏输入的 `seal` 命令。它和 HTML 使用相同格式及同一公钥，不必重新协商密钥。
@@ -67,7 +69,7 @@ node scripts/handoff.mjs receive --request /PRIVATE/keys/REQUEST_ID.request.json
 
 ## 接收方是 Claude 等 agent 时
 
-用户要给 agent 一个密钥时默认走这条，不让用户在聊天里粘贴：
+用户要给 agent 一个密钥时，不让用户在聊天里粘贴。人在这台电脑前、且密钥要存到 Git 之外的文件或 GitHub 密钥：用[本机交接页](references/local-page.md)。要写进项目里被忽略的 env 文件（本机交接页不写 Git 目录里的文件），或对方在别的电脑上：走下面这条。
 
 1. 先查代码确定真正要的变量名和用途（只要当前工作用得到的），再确定环境、要写入哪个被忽略的 env 文件；私钥目录用 `~/.config/secure-key-handoff/<项目>/`。
 2. 给出获取路径前先查官方文档：目录里已有且 `verified` 日期较近就用；否则查文档后写 `--guide-file`（或更新目录并注明 `source` 和 `verified`）。不凭记忆写菜单路径。

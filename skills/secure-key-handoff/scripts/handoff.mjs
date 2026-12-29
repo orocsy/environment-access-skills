@@ -359,7 +359,7 @@ async function gitRoot(path) {
 		current = parent;
 	}
 }
-async function outsideGit(path) {
+export async function outsideGit(path) {
 	await mkdir(path, { recursive: true, mode: 0o700 });
 	if (await gitRoot(path))
 		throw new SafeError("Private material must be outside every Git checkout");
