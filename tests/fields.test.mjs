@@ -501,3 +501,74 @@ test("catalog guidance is for test keys; a live request needs its own researched
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+// An env file in a nested checkout: the checkout around it must not be able to commit the key either.
+test("env install checks every checkout around the file, not only the nearest one", async () => {
+	const root = await mkdtemp(join(tmpdir(), "handoff-nested-"));
+	const init = (repo) => {
+		git(repo, "init", "-q");
+		git(repo, "config", "user.email", "t@example.invalid");
+		git(repo, "config", "user.name", "t");
+	};
+	const commit = (repo) => {
+		git(repo, "add", "-A");
+		assert.equal(git(repo, "commit", "-qm", "init").status, 0);
+	};
+	const nest = async (name, { outerFiles, outerIgnore, innerIgnore, innerExclude }) => {
+		const outer = join(root, name), app = join(outer, "app");
+		await mkdir(app, { recursive: true });
+		init(outer);
+		await writeFile(join(outer, "readme"), "x\n");
+		if (outerIgnore) await writeFile(join(outer, ".gitignore"), outerIgnore);
+		for (const file of outerFiles ?? []) await writeFile(join(app, file), "A=1\n");
+		git(outer, "add", "-f", ".");
+		assert.equal(git(outer, "commit", "-qm", "init").status, 0);
+		init(app);
+		if (innerIgnore) await writeFile(join(app, ".gitignore"), innerIgnore);
+		if (innerExclude) await writeFile(join(app, ".git", "info", "exclude"), innerExclude);
+		return app;
+	};
+	const submodule = async (name) => {
+		const lib = join(root, `${name}-lib`), outer = join(root, name);
+		await mkdir(lib);
+		init(lib);
+		await writeFile(join(lib, ".gitignore"), ".env.local\n");
+		commit(lib);
+		await mkdir(outer);
+		init(outer);
+		assert.equal(git(outer, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "app").status, 0);
+		commit(outer);
+		return join(outer, "app");
+	};
+	const install = async (name, app) => {
+		const info = await prepared(join(root, `${name}-request`), []);
+		const enc = join(root, `${name}.enc.json`);
+		run(["seal", "--request", info.delivery, "--out", enc, "--stdin", "true"], "re_DEMO_VALUE\n");
+		return run(["receive", "--request", info.pinned, "--key", info.privateKey, "--input", enc, "--dotenv", join(app, ".env.local"), "--env-name", "RESEND_API_KEY"]);
+	};
+	try {
+		for (const [name, setup, reason] of [
+			["outer-tracks-file", { outerFiles: [".env.local"], innerIgnore: ".env.local\n" }, /tracked by Git in the outer checkout/],
+			["outer-reads-folder", { outerFiles: ["other"], innerExclude: ".env.local\n" }, /not ignored by Git in the outer checkout/],
+			["outer-misses-staging", { outerFiles: ["other"], outerIgnore: "/app/.env.local\n", innerExclude: ".env.local\n" }, /staging/],
+		]) {
+			const app = await nest(name, setup);
+			const before = await readFile(join(app, ".env.local"), "utf8").catch(() => null);
+			const r = await install(name, app);
+			assert.notEqual(r.status, 0, name);
+			assert.match(r.stderr, reason, name);
+			assert.equal(await readFile(join(app, ".env.local"), "utf8").catch(() => null), before, `${name}: file untouched`);
+			assert.deepEqual((await readdir(app)).filter((n) => n.startsWith(".handoff-")), [], `${name}: no staging folder left`);
+		}
+		for (const [name, app] of [
+			["outer-ignores-too", await nest("outer-ignores-too", { outerFiles: ["other"], innerIgnore: ".env.local\n" })],
+			["outer-tracks-nothing-inside", await nest("outer-tracks-nothing-inside", { innerExclude: ".env.local\n" })],
+			["submodule", await submodule("submodule")],
+		]) {
+			const r = await install(name, app);
+			assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});

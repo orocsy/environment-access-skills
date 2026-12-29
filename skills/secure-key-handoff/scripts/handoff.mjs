@@ -10,7 +10,7 @@ import {
 	rename,
 	rm,
 } from "node:fs/promises";
-import { dirname, resolve, join, relative, basename } from "node:path";
+import { dirname, resolve, join, relative, basename, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
@@ -345,44 +345,60 @@ async function json(path) {
 		throw new SafeError("File is not valid JSON");
 	}
 }
-async function gitRoot(path) {
+// Every checkout that holds the folder, nearest first.
+async function gitRoots(path) {
+	const roots = [];
 	let current = await realpath(path);
 	while (true) {
 		try {
 			await lstat(join(current, ".git"));
-			return current;
+			roots.push(current);
 		} catch (e) {
 			if (e.code !== "ENOENT") throw e;
 		}
 		const parent = dirname(current);
-		if (parent === current) return null;
+		if (parent === current) return roots;
 		current = parent;
 	}
 }
 export async function outsideGit(path) {
 	await mkdir(path, { recursive: true, mode: 0o700 });
-	if (await gitRoot(path))
+	if ((await gitRoots(path)).length)
 		throw new SafeError("Private material must be outside every Git checkout");
 }
 async function privateFile(path, contents) {
 	await outsideGit(dirname(resolve(path)));
 	await writeFile(path, contents, { flag: "wx", mode: 0o600 });
 }
-// An env file may sit inside a checkout only if Git ignores it and doesn't track it.
+// Why Git could commit the file at folder/name, or null; the file need not exist. The checkout it sits in must ignore
+// it and not track it. A checkout around that one reaches it only by tracking it, or because it tracks something else
+// inside the inner checkout and so reads that folder as its own; then it must ignore the file too.
+async function commitRisk(folder, name) {
+	const roots = await gitRoots(folder);
+	for (const [depth, root] of roots.entries()) {
+		const rel = relative(root, join(folder, name));
+		const where = depth ? ` in the outer checkout ${root}` : "";
+		const git = (...args) => spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+		const tracked = git("--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel);
+		if (tracked.error) throw new SafeError("Git is needed to check the env file");
+		if (tracked.status === 0) return `${rel} is tracked by Git${where}`;
+		if (depth) {
+			const inner = relative(root, roots[0]).split(sep).join("/");
+			const held = git("--literal-pathspecs", "ls-files", "-s", "-z", "--", inner);
+			if (held.status !== 0) return `Git could not check the outer checkout ${root}`;
+			// Nothing tracked inside, or only a submodule entry: this checkout cannot add the inner folder's files.
+			const records = held.stdout.split("\0").filter(Boolean);
+			if (!records.length || (records.length === 1 && records[0].startsWith("160000 ") && records[0].endsWith(`\t${inner}`)))
+				continue;
+		}
+		if (git("check-ignore", "-q", "--", rel).status !== 0)
+			return `${rel} is not ignored by Git${where}; add it to .gitignore first`;
+	}
+	return null;
+}
 async function envFileAllowed(file) {
-	const folder = await realpath(dirname(file));
-	const root = await gitRoot(folder);
-	if (!root) return;
-	const rel = relative(root, join(folder, basename(file)));
-	const git = (...args) =>
-		spawnSync("git", ["-C", root, ...args, "--", rel], { encoding: "utf8" });
-	const tracked = git("ls-files", "--error-unmatch");
-	if (tracked.error) throw new SafeError("Git is needed to check the env file");
-	if (tracked.status === 0) throw new SafeError(`${rel} is tracked by Git`);
-	if (git("check-ignore", "-q").status !== 0)
-		throw new SafeError(
-			`${rel} is not ignored by Git; add it to .gitignore first`,
-		);
+	const risk = await commitRisk(await realpath(dirname(file)), basename(file));
+	if (risk) throw new SafeError(risk);
 }
 function envLine(name, value) {
 	if (/^[A-Za-z0-9_\-.:/+=@,]+$/.test(value)) return `${name}=${value}`;
@@ -470,13 +486,10 @@ async function editEnv(file, values, replace) {
 		await rm(stage, { recursive: true, force: true });
 	}
 }
-// True when the path is outside every checkout, or ignored by its checkout. The path need not exist.
+// True when no checkout could commit the path. The path need not exist; its folder's parent must.
 async function ignoredOutsideGit(path) {
 	const folder = await realpath(dirname(dirname(path)));
-	const root = await gitRoot(folder);
-	if (!root) return true;
-	const rel = relative(root, join(folder, basename(dirname(path)), basename(path)));
-	return spawnSync("git", ["-C", root, "check-ignore", "-q", "--", rel]).status === 0;
+	return (await commitRisk(folder, join(basename(dirname(path)), basename(path)))) === null;
 }
 // --input may be the downloads folder: pick the newest response for this request.
 async function findResponse(input, id) {
