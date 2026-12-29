@@ -23,6 +23,7 @@ $secure-key-handoff 对方打不开 HTML，给我不需要网页的方案。
 
 | 方式 | 适合谁 | 对方要做什么 |
 | --- | --- | --- |
+| [本机交接页](skills/secure-key-handoff/references/local-page.md) | 就在这台电脑前的人 | 粘贴一次，勾选保存位置 |
 | 离线 HTML | 普通电脑用户 | 打开文件、粘贴、下载密文 |
 | 隐藏输入 CLI | 有 Node 的技术人员 | 运行一条 seal 命令，粘贴后回车 |
 | 已有密码管理器 | 不能打开 HTML，也不想装工具的人 | 使用现有 1Password/Bitwarden 限时分享；发送方需要账号 |

@@ -157,7 +157,7 @@ async function json(path) {
 	if (Buffer.byteLength(raw) > 100000) throw new Error("File too large");
 	return JSON.parse(raw);
 }
-async function outsideGit(path) {
+export async function outsideGit(path) {
 	await mkdir(path, { recursive: true, mode: 0o700 });
 	let current = await realpath(path);
 	while (true) {

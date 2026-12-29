@@ -29,3 +29,9 @@ POSIX 权限检查不能代替 Windows ACL；Windows 的 Node CLI 和单元边�
 ## 远端结果
 
 代码提交 `de07cafeab9d9aaf443b2de5a73e79b01c674cb6` 的 [GitHub Actions](https://github.com/orocsy/environment-access-skills/actions/runs/41000452911) 已通过。矩阵覆盖 Linux 和 Windows 的 Node 测试、缺陷注入；Linux 另跑真实终端与 Chromium。CI 未安装 age 时对应分组明确跳过，age 的实际往返与错身份拒绝已在本机安装的标准工具上验证。
+
+## 本机交接页（2026-12-30）
+
+- Node.js 22.13：5 个测试分组通过，全部使用合成密钥、假服务和假 `gh`。覆盖：接受后存本机文件与 GitHub（密钥只走标准输入）、拒绝、未勾选的位置不动、部分失败可重试、8 次后关闭、过期、Git 目录内拒绝、保留文件其他内容、0600、无临时文件残留、其他来源/主机名/无口令的请求被拒、显示与日志中没有密钥或其片段。
+- 桌面应用内置浏览器：合成密钥走完拒绝 → 重试 → 保存 → 程序退出。
+- 没有在 Windows 或手机浏览器里实测页面。
