@@ -4,7 +4,8 @@ import { createServer, request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { looksWrong, nextContent, scrub, servePage, validateJob } from "../skills/secure-key-handoff/scripts/handoff-page.mjs";
+import { computeMd5FormSign, isMixedJob, looksWrong, nextContent, scrub, servePage, validateJob } from "../skills/secure-key-handoff/scripts/handoff-page.mjs";
+import { inferFieldNameBefore, parseMixedText } from "../skills/secure-key-handoff/scripts/mixed-text.mjs";
 
 const GOOD = "synthetic-good-key-0123456789abcdef";
 const BAD = "synthetic-bad-key-fedcba9876543210";
@@ -160,4 +161,162 @@ test("env files keep other lines; odd input and unsafe job files are refused", (
 		{ verify: { url: "https://user:pw@api.example.test" } },
 	])
 		assert.throws(() => validateJob({ ...job, ...change }), /Job file/);
+});
+
+test("mixed-text parser pairs cross-line and blank-line labels, infers manual spans, and redacts safely", () => {
+	const fakeKey = "0123456789abcdef0123456789abcdef";
+	const fakeSec = "fedcba9876543210fedcba9876543210";
+	const fakeNote = "InternalMemo-SecretTag-99";
+	const raw = [
+		"ERP 正式网关：https://openapi.example.test",
+		"APP Key",
+		"",
+		fakeKey,
+		"APP Secret",
+		fakeSec,
+		`备注：内部代号 ${fakeNote}，公开编码 PUB20260001。`,
+	].join("\n");
+
+	const res = parseMixedText(raw, {
+		envPrefix: "ERP_",
+		publicTokens: ["PUB20260001"],
+		manualSpans: [{ value: fakeNote }],
+	});
+	assert.equal(res.fields.ERP_APP_KEY, fakeKey);
+	assert.equal(res.fields.ERP_APP_SECRET, fakeSec);
+	assert.equal(res.fields.ERP_CUSTOM_SECRET_1, fakeNote);
+	assert.ok(res.redactedText.includes("https://openapi.example.test"));
+	assert.ok(res.redactedText.includes("PUB20260001"));
+	assert.ok(res.redactedText.includes("<REDACTED:ERP_APP_KEY>"));
+	assert.ok(res.redactedText.includes("<REDACTED:ERP_APP_SECRET>"));
+	assert.ok(!res.redactedText.includes(fakeKey) && !res.redactedText.includes(fakeSec) && !res.redactedText.includes(fakeNote));
+
+	// Preceding-label lookback when user manually selects value after blank line
+	assert.equal(inferFieldNameBefore(raw, raw.indexOf(fakeKey), { envPrefix: "ERP_" }), "ERP_APP_KEY");
+	assert.equal(inferFieldNameBefore(raw, raw.indexOf(fakeSec), { envPrefix: "ERP_" }), "ERP_APP_SECRET");
+	const manualOnly = parseMixedText(raw, {
+		envPrefix: "ERP_",
+		manualSpans: [
+			{ start: raw.indexOf(fakeSec), end: raw.indexOf(fakeSec) + fakeSec.length, value: fakeSec, name: "" },
+			{ start: raw.indexOf(fakeKey), end: raw.indexOf(fakeKey) + fakeKey.length, value: fakeKey, name: "ERP_CUSTOM_SECRET_2" },
+		],
+	});
+	assert.equal(manualOnly.fields.ERP_APP_SECRET, fakeSec);
+	assert.equal(manualOnly.fields.ERP_APP_KEY, fakeKey);
+
+	// Unmark removes a detected secret
+	const unmarked = parseMixedText(`APP Key\n\n${fakeKey}\n`, { envPrefix: "ERP_", unmarkedValues: [fakeKey] });
+	assert.equal(Object.keys(unmarked.fields).length, 0);
+	assert.ok(unmarked.redactedText.includes(fakeKey));
+
+	// Multi-secret scrub wipes every secret and chunk
+	const cleaned = scrub(`err ${fakeKey} and ${fakeSec.slice(0, 8)}`, { a: fakeKey, b: fakeSec });
+	assert.ok(!cleaned.includes(fakeKey) && !cleaned.includes(fakeSec.slice(0, 8)));
+});
+
+test("mixed-text local page previews, verifies md5-form, saves 0600 env/json and redactedOut zero-leak", async (t) => {
+	const fakeKey = "aabbccddeeff00112233445566778899";
+	const fakeSec = "99887766554433221100ffeeddccbbaa";
+	const fakeTok = "11223344556677889900aabbccddeeff";
+	const dir = await mkdtemp(join(tmpdir(), "handoff-mixed-"));
+	let signMatched = false;
+	const service = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const c of request) chunks.push(c);
+		const form = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString("utf8")));
+		const gotSign = form.sign;
+		delete form.sign;
+		signMatched = gotSign === computeMd5FormSign(fakeSec, form);
+		response.writeHead(signMatched ? 200 : 401, { "content-type": "application/json" });
+		response.end(JSON.stringify(signMatched ? { code: 0, msg: "ok" } : { code: 401, msg: `bad ${fakeKey} ${fakeSec}` }));
+	});
+	await new Promise((done) => service.listen(0, "127.0.0.1", done));
+	t.after(async () => {
+		service.closeAllConnections();
+		service.close();
+		await rm(dir, { recursive: true, force: true });
+	});
+
+	const envPath = join(dir, "vault", "erp.env");
+	const jsonPath = join(dir, "vault", "erp.json");
+	const redPath = join(dir, "inbox", "context.redacted.md");
+	const job = {
+		title: "ERP 混合文本交接",
+		extractFromText: true,
+		envPrefix: "ERP_",
+		fields: [
+			{ name: "ERP_APP_KEY", aliases: ["APP Key"], required: true },
+			{ name: "ERP_APP_SECRET", aliases: ["APP Secret"], required: true },
+		],
+		redactedOut: redPath,
+		verify: {
+			mode: "md5-form",
+			url: `http://127.0.0.1:${service.address().port}/open/shops/query`,
+			appKeyField: "ERP_APP_KEY",
+			appSecretField: "ERP_APP_SECRET",
+			accessTokenField: "ERP_ACCESS_TOKEN",
+			skipIfMissingToken: true,
+			extraParams: { biz: { page_index: 1 } },
+			contains: '"code":0',
+		},
+		saveTo: [
+			{ type: "env-file", path: envPath, values: { ERP_BASE_URL: "https://openapi.example.test" } },
+			{ type: "json-file", path: jsonPath, field: "credentials" },
+		],
+	};
+	assert.equal(isMixedJob(job), true);
+	assert.equal(validateJob(job), job);
+
+	const said = [];
+	const seen = [];
+	let ready;
+	const opened = new Promise((done) => (ready = done));
+	const finished = servePage({
+		job,
+		minutes: 5,
+		say: (line) => said.push(line),
+		onReady: ready,
+	});
+	const address = await opened;
+	const origin = new URL(address).origin;
+	const rawText = `正式地址：https://openapi.example.test\nAPP Key\n\n${fakeKey}\nAPP Secret\n${fakeSec}\naccess_token: ${fakeTok}\n`;
+
+	const prevRes = await fetch(`${address}preview`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: origin },
+		body: JSON.stringify({ rawText }),
+	});
+	const prev = await prevRes.json();
+	assert.equal(prev.items.length, 3);
+	assert.ok(!JSON.stringify(prev).includes(fakeKey));
+
+	const saveRes = await fetch(`${address}key`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: origin },
+		body: JSON.stringify({ rawText, to: [0, 1] }),
+	});
+	const saveJson = await saveRes.json();
+	seen.push(JSON.stringify(saveJson));
+	assert.equal(saveJson.done, true);
+	assert.equal(signMatched, true);
+	const outcome = await finished;
+	assert.deepEqual(outcome, { done: true, saved: [0, 1] });
+
+	if (process.platform !== "win32") {
+		assert.equal((await stat(envPath)).mode & 0o777, 0o600);
+		assert.equal((await stat(jsonPath)).mode & 0o777, 0o600);
+	}
+	const envTxt = await readFile(envPath, "utf8");
+	assert.ok(envTxt.includes(`ERP_APP_KEY='${fakeKey}'`));
+	assert.ok(envTxt.includes(`ERP_APP_SECRET='${fakeSec}'`));
+	assert.ok(envTxt.includes(`ERP_ACCESS_TOKEN='${fakeTok}'`));
+	assert.ok(envTxt.includes("ERP_BASE_URL='https://openapi.example.test'"));
+
+	const redTxt = await readFile(redPath, "utf8");
+	assert.ok(redTxt.includes("正式地址：https://openapi.example.test"));
+	for (const s of [fakeKey, fakeSec, fakeTok]) {
+		assert.ok(!redTxt.includes(s));
+		assert.ok(!said.join("\n").includes(s));
+		assert.ok(!seen.join("\n").includes(s));
+	}
 });
